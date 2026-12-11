@@ -185,6 +185,8 @@ const sent = (method: string, matcher: string | RegExp) => mock.state.requests.f
 
 const renewals = () => sent('PATCH', new RegExp(`^${LEASE}/`));
 const releases = () => sent('DELETE', new RegExp(`^${LEASE}/`));
+// The mock records `url.pathname`, so the list's query string is already stripped
+const lists = () => sent('GET', LEASE);
 const wanted = (index = 0) => sent('POST', LEASE)[index].body as LeaseRequest;
 
 function submission(): Submitted {
@@ -229,8 +231,37 @@ function leaseRow(id: number, layer: number, serial: string, expiresInSeconds: n
 }
 
 const flying = () => { mock.state.vehicles = [vehicleFor(SERIAL, 'Test Bird')]; };
-const grounded = () => {
-    mock.state.vehicles = [{ ...vehicleFor(SERIAL, 'Test Bird'), is_live_streaming: false }];
+/**
+ * Powered up on the ground and not yet streaming - PREP. Active, so it keeps its
+ * marker, but there is no stream to put behind a video button yet.
+ *
+ * This used to be called `grounded` and left `flight_status` at FLYING, which is a
+ * state the aircraft does not really reach: in the air with the cloud link up it IS
+ * streaming, and flying without streaming means the link has broken. So the suite
+ * was rehearsing a near-impossible state and never built the ordinary one below.
+ */
+const preparing = () => {
+    mock.state.vehicles = [{
+        ...vehicleFor(SERIAL, 'Test Bird'),
+        flight_status: 'PREP',
+        is_live_streaming: false
+    }];
+};
+
+/**
+ * The fleet's resting state, and where it spends most of its life: on the ground,
+ * shut down, not streaming. NOTHING is active, which is the one condition that
+ * sends control() out through its early return - and therefore the one condition
+ * under which a lease used to be left unreleased.
+ */
+const landed = () => {
+    mock.state.vehicles = [{
+        ...vehicleFor(SERIAL, 'Test Bird'),
+        // Any status that is not FLYING or PREP. Skydio's exact word for it does not
+        // matter to the Task, only that it is neither of the two it treats as active
+        flight_status: 'LANDED',
+        is_live_streaming: false
+    }];
 };
 
 /** Age a lease past its grace window, so the suite does not have to wait out five minutes */
@@ -334,7 +365,7 @@ describe('SKYDIO_VIDEO_DELIVERY', () => {
         assert.ok(held !== undefined);
 
         mock.state.requests = [];
-        grounded();
+        preparing();
         await invoke();
 
         assert.equal(releases().length, 0, 'the lease was released while still in grace');
@@ -359,7 +390,7 @@ describe('SKYDIO_VIDEO_DELIVERY', () => {
         // mock is holding, rather than making the suite wait for it
         mock.state.requests = [];
         expire(SERIAL);
-        grounded();
+        preparing();
 
         const { code, out } = await invoke();
         assert.equal(code, 0);
@@ -374,6 +405,71 @@ describe('SKYDIO_VIDEO_DELIVERY', () => {
             'an aircraft with no lease kept a video button');
     });
 
+    it('lease: an expired lease is released with the whole fleet on the ground', async () => {
+        // The state the suite never built. Nothing FLYING, nothing PREP, nothing
+        // streaming - so control() takes its early return, and the release pass used
+        // to sit BELOW that return. A lease that expired overnight was never released
+        // at all, which is every lease, every night
+        reset();
+        await invoke();
+
+        mock.state.requests = [];
+        expire(SERIAL);
+        landed();
+
+        const { code, out } = await invoke();
+        assert.equal(code, 0);
+
+        assert.match(out, /no vehicles currently in flight/i);
+        assert.equal(releases().length, 1, 'an idle fleet left its expired lease behind');
+        assert.equal(mock.state.leases.size, 0);
+        assert.equal(sent('POST', LEASE).length, 0, 'an idle fleet minted a lease');
+        assert.equal(renewals().length, 0, 'an idle fleet renewed a lease');
+    });
+
+    it('lease: one aircraft going stale does not touch another that is streaming', async () => {
+        // Leases are judged one at a time, each by its own expiration and its own
+        // source_id. A second aircraft in flight must not renew the first one's lease,
+        // and must not keep it from being released either
+        reset({}, {
+            vehicles: [
+                vehicleFor(SERIAL, 'First Bird'),
+                {
+                    ...vehicleFor(SERIAL2, 'Second Bird'),
+                    flight_status: 'LANDED',
+                    is_live_streaming: false
+                }
+            ],
+            leases: [leaseRow(41, LAYER, SERIAL2, -60)]
+        });
+
+        const { code } = await invoke();
+        assert.equal(code, 0);
+
+        // the stale one is gone, named by its own id and nothing else
+        assert.deepEqual(releases().map((req) => req.path), [`${LEASE}/41`]);
+        assert.equal([...mock.state.leases.values()].some((row) => row.source_id === SERIAL2), false,
+            'a stale lease survived because another aircraft happened to be streaming');
+
+        // and the aircraft that IS streaming got a lease of its own, not the other's
+        assert.notEqual(leaseFor(SERIAL).id, 41);
+        assert.equal(renewals().length, 0,
+            'there was no lease of its own for the flyer to renew, so nothing should have been renewed');
+    });
+
+    it('lease: an idle Layer that carries no video asks CloudTAK for nothing', async () => {
+        // Releasing while idle costs one lease list per invocation that used to make no
+        // calls at all, so it is gated. Without the gate a Layer with video switched
+        // off would list leases once a minute, forever, to find nothing
+        reset({ SKYDIO_VIDEO_STREAM: 'none' });
+        landed();
+        mock.state.requests = [];
+
+        const { code } = await invoke();
+        assert.equal(code, 0);
+        assert.equal(lists().length, 0, 'video is off, yet the lease list was fetched anyway');
+    });
+
     it('lease: the next stream gets a different URL from the last', async () => {
         // The point of releasing at all: CloudTAK mints `path` with randomUUID() on
         // create and never changes it on renewal, so a lease held across sorties would
@@ -384,7 +480,7 @@ describe('SKYDIO_VIDEO_DELIVERY', () => {
         assert.ok(first !== undefined);
 
         expire(SERIAL);
-        grounded();
+        preparing();
         await invoke();
         assert.equal(mock.state.leases.size, 0);
 
@@ -404,7 +500,7 @@ describe('SKYDIO_VIDEO_DELIVERY', () => {
 
         mock.state.requests = [];
         expire(SERIAL);
-        grounded();
+        preparing();
         mock.state.releaseFailure = 500;
 
         const { code, out } = await invoke();
@@ -870,7 +966,7 @@ describe('SKYDIO_VIDEO_DELIVERY', () => {
 
         mock.state.requests = [];
         expire(SERIAL);
-        grounded();
+        preparing();
         mock.state.deniedScopes = ['video:delete'];
 
         const { code, out } = await invoke();

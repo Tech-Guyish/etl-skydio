@@ -1251,6 +1251,40 @@ export default class Task extends ETL {
 
         if (active.length === 0) {
             console.log('ok - no vehicles currently in flight');
+
+            // An idle fleet is exactly WHEN a lease goes stale, so the release pass has
+            // to run here too. This used to sit below the return, which meant a lease
+            // was only ever released while something was airborne - and nothing is
+            // airborne overnight, which is when every lease expires
+            //
+            // leases() walks the list, releases what has expired, and returns before
+            // minting when nothing is streaming, so handing it the empty `active` set
+            // does the housekeeping and nothing else
+            //
+            // The two guards inside leases() are repeated here rather than relied on:
+            // theirs is a message for an operator whose video is missing, and on this
+            // path they would print once a minute, forever, for a Layer that simply
+            // does not carry video
+            if (env.SKYDIO_VIDEO_STREAM !== 'none'
+                && deliveryMode(env) === 'lease'
+                && layer.connection !== null
+                && env.SKYDIO_API_TOKEN_ID) {
+                try {
+                    // `streams` is only read for aircraft in the list it is handed, and
+                    // that list is empty here, so there is no ephemeral state to fetch
+                    await this.leases(env, layer, active, {});
+                } catch (err) {
+                    // Housekeeping must not turn an idle invocation into a failure
+                    const denied = videoPermissionDenied(err);
+
+                    if (denied) {
+                        console.error(`not ok - expired video leases could not be released while the fleet is idle, so their URLs may not rotate. ${grantVideoAdvice(denied)}`);
+                    } else {
+                        console.error(err);
+                    }
+                }
+            }
+
             return;
         }
 
