@@ -169,6 +169,7 @@ function reset(
     mock.state.listMalformed = false;
     mock.state.listTotal = null;
     mock.state.listEndless = false;
+    mock.state.deniedScopes = [];
     mock.state.skydioToken = TOKEN;
     mock.state.unauthorized = [];
     mock.state.cron = 'rate(1 minute)';
@@ -794,6 +795,91 @@ describe('SKYDIO_VIDEO_DELIVERY', () => {
         const marker = markerFor(submission(), SERIAL);
         assert.equal(marker.properties.video, undefined);
         assert.ok(marker.properties.callsign, 'it lost the position too');
+    });
+
+    it('lease: a Layer without the video permission is told how to grant it', async () => {
+        // The first thing every operator who turns lease delivery on will meet, because
+        // capabilities.json declares video:* OPTIONAL and CloudTAK grants a declared
+        // permission by itself only where the Task marks it required. CloudTAK's refusal
+        // says what is missing but not what to do, and the status code does not even
+        // survive @tak-ps/etl's fetch - so the Task has to supply the remedy
+        reset();
+        mock.state.deniedScopes = ['video:read'];
+
+        const { code, out } = await invoke();
+        assert.equal(code, 0, 'a missing permission must not cost the positions');
+
+        assert.match(out, /video:read permission/,
+            'it did not name the permission CloudTAK actually refused');
+        assert.match(out, /Permissions Requested/,
+            'it did not say where in CloudTAK to grant it');
+        assert.match(out, /declares it optional it is NOT granted for you/,
+            'it did not say why the permission is missing in the first place');
+        assert.match(out, /SKYDIO_VIDEO_STREAM to none/,
+            'it did not offer the way out for a Layer that carries no video');
+
+        assert.equal(sent('POST', LEASE).length, 0, 'it tried to mint anyway');
+
+        const marker = markerFor(submission(), SERIAL);
+        assert.equal(marker.properties.video, undefined, 'it attached an unplayable video');
+        assert.ok(marker.properties.callsign, 'it lost the position too');
+    });
+
+    it('lease: the advice also fires when only the MINT is refused', async () => {
+        // video:read and video:create are separately grantable, so a Layer can list
+        // leases and not create one. The top-level check never sees that - the list
+        // succeeded - which is why the per-aircraft catch carries the same advice
+        reset();
+        mock.state.deniedScopes = ['video:create'];
+
+        const { code, out } = await invoke();
+        assert.equal(code, 0);
+
+        assert.equal(sent('GET', LEASE).length > 0, true, 'the list should have succeeded');
+        assert.match(out, /video:create permission/,
+            'it did not name the level that was actually refused');
+        assert.match(out, /Permissions Requested/, 'the mint path gave no remedy');
+
+        const marker = markerFor(submission(), SERIAL);
+        assert.equal(marker.properties.video, undefined);
+    });
+
+    it('lease: a failure that is NOT about permissions still reports its own cause', async () => {
+        // Sabotage guard. The advice is matched out of an error MESSAGE, because the
+        // status code is gone by then - so the matcher has to be narrow enough that an
+        // unrelated 500 does not get answered with "grant the video permission", which
+        // would send somebody to fix a setting that was never wrong
+        reset();
+        mock.state.leaseFailure = 500;
+
+        const { code, out } = await invoke();
+        assert.equal(code, 0);
+
+        assert.match(out, /lease refused by the test/,
+            'it swallowed the real cause');
+        assert.ok(!out.includes('Permissions Requested'),
+            `it blamed permissions for an unrelated failure: ${out}`);
+    });
+
+    it('lease: a release refused for want of the permission says so too', async () => {
+        // Site three. A Layer holding video:read and video:create but not video:delete
+        // lists and mints, then cannot release - and a URL that will not rotate is
+        // exactly the thing worth explaining rather than logging as a bare 403
+        reset();
+        await invoke();
+
+        mock.state.requests = [];
+        expire(SERIAL);
+        grounded();
+        mock.state.deniedScopes = ['video:delete'];
+
+        const { code, out } = await invoke();
+        assert.equal(code, 0, 'a refused release must not fail the invocation');
+
+        assert.match(out, /could not be released/i);
+        assert.match(out, /video:delete permission/);
+        assert.match(out, /Permissions Requested/);
+        assert.equal(mock.state.leases.size, 1, 'the lease should still be there');
     });
 
     it('lease: three runs on one unbroken stream mint once and release nothing', async () => {

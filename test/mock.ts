@@ -109,6 +109,14 @@ export type MockState = {
     listTotal: number | null,
     /** Answers a FULL page forever, so only a page cap can end the walk */
     listEndless: boolean,
+    /**
+     * Video scopes this Layer has NOT been granted, named exactly as CloudTAK
+     * names them - `video:read`, `video:create`, `video:update`, `video:delete`.
+     * Separate levels rather than one flag because they are separately grantable:
+     * a Layer can hold video:read and not video:create, so the list succeeds and
+     * only the mint is refused
+     */
+    deniedScopes: string[],
     /** When set, a Skydio call must carry exactly this, not merely something */
     skydioToken: string | null,
     /** Paths that arrived with no usable credential - asserted empty after every test */
@@ -178,6 +186,7 @@ export function createMock(): {
         listMalformed: false,
         listTotal: null,
         listEndless: false,
+        deniedScopes: [],
         skydioToken: null,
         unauthorized: []
     };
@@ -270,6 +279,28 @@ export function createMock(): {
             }
 
             const leaseBase = `/api/connection/${CONNECTION}/video/lease`;
+
+            // CloudTAK guards each video route with its own scope
+            // (`Auth.security('video:read', ...)` in connection-video-lease.ts), so the
+            // mock resolves the scope the same way and refuses in CloudTAK's own words -
+            // which is the string the Task has to recognise
+            let scope: string | null = null;
+            if (path === leaseBase) {
+                if (method === 'GET') scope = 'video:read';
+                else if (method === 'POST') scope = 'video:create';
+            } else if (path.startsWith(`${leaseBase}/`)) {
+                if (method === 'PATCH') scope = 'video:update';
+                else if (method === 'DELETE') scope = 'video:delete';
+            }
+
+            if (scope !== null && state.deniedScopes.includes(scope)) {
+                json(res, 403, {
+                    status: 403,
+                    message: `Layer token does not have the ${scope} permission`,
+                    messages: []
+                });
+                return;
+            }
 
             if (method === 'GET' && path === leaseBase) {
                 const page = Number(url.searchParams.get('page') ?? 0);

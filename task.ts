@@ -390,6 +390,41 @@ function withCredentials(env: Static<typeof InputSchema>, url: string): string {
 }
 
 /**
+ * The video permission level CloudTAK refused, or null when the error is about
+ * something else. Its wording is fixed in `api/common/auth.ts`:
+ * `Layer token does not have the video:read permission` (and the same sentence
+ * for a Connection token)
+ *
+ * Matched on the MESSAGE because that is all there is: @tak-ps/etl's `fetch`
+ * rethrows `new Error(json.message)` and drops the status code, so a 403 cannot
+ * be told from a 404 by anything but its text
+ */
+function videoPermissionDenied(err: unknown): string | null {
+    const message = err instanceof Error ? err.message : String(err);
+    const found = /\bdoes not have the (video:[a-z*]+) permission\b/i.exec(message);
+
+    return found ? found[1] : null;
+}
+
+/**
+ * What to do about it, said in full
+ *
+ * This is the first thing every operator who turns on lease delivery meets,
+ * because `capabilities.json` declares `video:*` OPTIONAL: CloudTAK grants a
+ * declared permission by itself only where the Task marks it required
+ * (`LayerTaskUpdateModal.vue` - `permission.required || alreadyGranted`).
+ *
+ * Marking it required instead was considered and rejected. It would make every
+ * Skydio Layer ask for the video permission whether or not it delivers video,
+ * and a change whose whole argument is least privilege should not demand a
+ * permission it may never use. The cost of that choice is this message, so the
+ * message has to carry its own remedy
+ */
+function grantVideoAdvice(scope: string): string {
+    return `CloudTAK refused it for want of the ${scope} permission. Grant this Layer the video permission in CloudTAK: it is listed under Permissions Requested in the Layer's task settings, and because this Task declares it optional it is NOT granted for you. Granting video:* covers listing, minting, renewing and releasing. If this Layer is not meant to carry video at all, set SKYDIO_VIDEO_STREAM to none instead`;
+}
+
+/**
  * Build the CoT `__video` detail - `VideoAttributes` describes the stream and the
  * `ConnectionEntry` is what ATAK persists in its video library
  *
@@ -1117,7 +1152,13 @@ export default class Task extends ETL {
             } catch (err) {
                 // Not worth failing an invocation over, but it does mean the next stream
                 // may reuse this URL, so it is logged as a cause rather than a mystery
-                console.error(`not ok - ${serial} expired video lease could not be released, so its URL may not rotate`, err instanceof Error ? err.message : err);
+                const denied = videoPermissionDenied(err);
+
+                if (denied) {
+                    console.error(`not ok - ${serial} expired video lease could not be released, so its URL may not rotate. ${grantVideoAdvice(denied)}`);
+                } else {
+                    console.error(`not ok - ${serial} expired video lease could not be released, so its URL may not rotate`, err instanceof Error ? err.message : err);
+                }
             }
         }
 
@@ -1168,7 +1209,17 @@ export default class Task extends ETL {
             } catch (err) {
                 // One aircraft failing to get a lease must not cost the whole fleet its
                 // positions - that marker simply carries no video detail this run
-                console.error(`not ok - ${serial} video lease failed`, err instanceof Error ? err.message : err);
+                //
+                // Checked per aircraft as well as at the top: a Layer can hold video:read
+                // and not video:create, in which case the list succeeds and only the mint
+                // is refused - and then the top-level check never sees it
+                const denied = videoPermissionDenied(err);
+
+                if (denied) {
+                    console.error(`not ok - ${serial} video lease failed, so its marker carries no video. ${grantVideoAdvice(denied)}`);
+                } else {
+                    console.error(`not ok - ${serial} video lease failed`, err instanceof Error ? err.message : err);
+                }
             }
         }
 
@@ -1241,7 +1292,13 @@ export default class Task extends ETL {
                 if (leaseUrls.size > 0) console.log(`ok - ${leaseUrls.size} video lease(s) ready`);
             } catch (err) {
                 // Positions matter more than video - report and carry on without it
-                console.error(err);
+                const denied = videoPermissionDenied(err);
+
+                if (denied) {
+                    console.error(`not ok - no video lease could be requested, so no video is attached to any marker this run. Positions are unaffected. ${grantVideoAdvice(denied)}`);
+                } else {
+                    console.error(err);
+                }
             }
         }
 
