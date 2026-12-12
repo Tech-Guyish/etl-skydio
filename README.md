@@ -137,8 +137,11 @@ Each streaming aircraft gets one CloudTAK video lease, keyed by `source_id` on i
   is under twice the interval - the margin that survives one missed invocation. A `cron(...)`
   schedule can be irregular, so no interval is inferred from one and no warning is raised.
 - Releasing also stops a Layer accumulating one lease for every aircraft it has ever seen.
-- `secure` is left off deliberately: a secure lease is read back with `{{username}}:{{password}}`
-  placeholders in place of a playable URL.
+- `secure` is left off deliberately. A secure lease IS usable by a Task - the credentials come
+  back in the lease object beside the templated protocol URL, and the caller substitutes them.
+  This Task does not, because substituting them would put `user:pass` back into the CoT marker,
+  which is the leak `lease` delivery exists to remove. The unguessable lease path is the
+  protection instead.
 - A lease that cannot be minted means that marker carries **no** video detail for that run. It does
   not fall back to Skydio's URL, which would put a button on the map that fails on every device.
 - `SKYDIO_API_TOKEN_ID` is **required** in this mode. Without it CloudTAK would pull the stream

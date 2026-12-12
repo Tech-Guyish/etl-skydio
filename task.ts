@@ -1193,9 +1193,12 @@ export default class Task extends ETL {
                         source_id: serial,
                         source_type: 'uas-rotor',
                         source_model: vehicle.vehicle_class || 'Skydio',
-                        // secure: true would have CloudTAK hand back a URL carrying
-                        // {{username}}:{{password}} placeholders rather than a playable
-                        // one, because leases are read back in TEMPLATE population
+                        // A secure lease is usable by a Task - the credentials come back
+                        // in the lease object beside the templated protocol URL, and the
+                        // caller substitutes them (etl-shotover does exactly this). We do
+                        // not, because substituting them would put user:pass back into the
+                        // CoT marker, which is the leak this delivery mode exists to
+                        // remove. The unguessable lease path is the protection instead.
                         secure: false,
                         proxy
                     })
